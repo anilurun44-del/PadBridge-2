@@ -5,15 +5,25 @@ import android.bluetooth.*
 import android.content.Context
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.os.SystemClock
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 /** Telefonu Bluetooth HID gamepad olarak tanıtır. Rapor: 16 buton, hat, LX LY RX RY, LT RT */
 @SuppressLint("MissingPermission")
 class HidGamepad(private val ctx: Context, private val log: (String) -> Unit) {
+
+    // ===== AYARLAR =====
+    private val EDGE_GAP = 5L      // tuş/D-pad/tetik/çubuk bırakma: paketler arası en az ms
+    private val STICK_GAP = 20L    // çubuk hareketi: paketler arası en az ms (düşük = hızlı ama lag riski)
+    private val STICK_STEP = 3     // bundan küçük çubuk değişimi gönderilmez (0-127 ölçeği)
+    private val KEEPALIVE = 100L   // boşta bu aralıkla durumu tekrar gönder
+    // ===================
+
     private val adapter: BluetoothAdapter =
         (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
-    private var hid: BluetoothHidDevice? = null
+    @Volatile private var hid: BluetoothHidDevice? = null
     @Volatile private var host: BluetoothDevice? = null
 
     private val lock = Any()
@@ -22,35 +32,50 @@ class HidGamepad(private val ctx: Context, private val log: (String) -> Unit) {
     private var sent = false
     private var btn = 0
 
-    // Gönderim ayrı iş parçacığında, en fazla her MIN_GAP ms'de bir.
-    // Lag olursa 8 -> 15 yap, çok yavaş gelirse 8 -> 5 yap.
-    private val MIN_GAP = 8L
-    private val thread = HandlerThread("hid-send").apply { start() }
+    private val thread = HandlerThread("hid-send", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
-    private var pending = false
+    private var pendingAt = Long.MAX_VALUE
     @Volatile private var lastSentAt = 0L
 
     private val flush = Runnable {
-        val snap: ByteArray
-        synchronized(lock) { pending = false; snap = r.copyOf() }
+        val snap = ByteArray(9)
+        var skip = false
+        synchronized(lock) {
+            pendingAt = Long.MAX_VALUE
+            System.arraycopy(r, 0, snap, 0, 9)
+            skip = sent && snap.contentEquals(last)
+        }
+        if (skip) return@Runnable
         val h = hid
         val d = host
         if (h == null || d == null) return@Runnable
-        if (sent && snap.contentEquals(last)) return@Runnable
         val ok = h.sendReport(d, 1, snap)
         lastSentAt = SystemClock.uptimeMillis()
-        if (ok) {
-            synchronized(lock) { System.arraycopy(snap, 0, last, 0, 9); sent = true }
-        } else schedule()
+        synchronized(lock) {
+            if (ok) { System.arraycopy(snap, 0, last, 0, 9); sent = true } else sent = false
+        }
     }
 
-    private fun schedule() {
+    private fun schedule(edge: Boolean) {
+        val now = SystemClock.uptimeMillis()
+        val due = maxOf(now, lastSentAt + (if (edge) EDGE_GAP else STICK_GAP))
         synchronized(lock) {
-            if (pending) return
-            pending = true
+            if (pendingAt <= due) return
+            pendingAt = due
+            handler.removeCallbacks(flush)
+            handler.postAtTime(flush, due)
         }
-        val wait = (MIN_GAP - (SystemClock.uptimeMillis() - lastSentAt)).coerceAtLeast(0L)
-        handler.postDelayed(flush, wait)
+    }
+
+    private val beat = object : Runnable {
+        override fun run() {
+            if (host == null) return
+            if (SystemClock.uptimeMillis() - lastSentAt >= KEEPALIVE) {
+                synchronized(lock) { sent = false }
+                schedule(false)
+            }
+            handler.postDelayed(this, KEEPALIVE)
+        }
     }
 
     private val descriptor = intArrayOf(
@@ -78,9 +103,12 @@ class HidGamepad(private val ctx: Context, private val log: (String) -> Unit) {
                 host = d
                 synchronized(lock) { sent = false }
                 log("Bağlı: ${d.name ?: d.address}")
-                schedule()
+                schedule(true)
+                handler.removeCallbacks(beat)
+                handler.postDelayed(beat, KEEPALIVE)
             } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
                 host = null
+                handler.removeCallbacks(beat)
                 log("Bağlantı yok")
             }
         }
@@ -102,7 +130,7 @@ class HidGamepad(private val ctx: Context, private val log: (String) -> Unit) {
 
     fun start() { adapter.getProfileProxy(ctx, listener, BluetoothProfile.HID_DEVICE) }
     fun stop() {
-        handler.removeCallbacks(flush)
+        handler.removeCallbacksAndMessages(null)
         thread.quitSafely()
         hid?.let { it.unregisterApp(); adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE, it) }
     }
@@ -110,31 +138,59 @@ class HidGamepad(private val ctx: Context, private val log: (String) -> Unit) {
     fun connect(d: BluetoothDevice) { hid?.connect(d) }
     fun renameXbox() { adapter.name = "Xbox Wireless Controller" }
 
-    private fun ax(v: Float) = (v.coerceIn(-1f, 1f) * 127).toInt().toByte()
+    private fun ax(v: Float): Int = (v.coerceIn(-1f, 1f) * 127f).toInt()
+
+    // Küçük titremeleri yok say; merkez ve uç değerleri hep geçir
+    private fun keep(old: Int, new: Int): Int =
+        if (new == old) old
+        else if (new == 0 || abs(new) >= 125 || abs(new - old) >= STICK_STEP) new
+        else old
 
     fun button(bit: Int, down: Boolean) {
         synchronized(lock) {
-            btn = if (down) btn or (1 shl bit) else btn and (1 shl bit).inv()
+            val nb = if (down) btn or (1 shl bit) else btn and (1 shl bit).inv()
+            if (nb == btn) return
+            btn = nb
             r[0] = btn.toByte(); r[1] = (btn shr 8).toByte()
         }
-        schedule()
+        schedule(true)
     }
+
     fun dpad(hx: Int, hy: Int) {
         val v = when {
             hx == 0 && hy == -1 -> 1; hx == 1 && hy == -1 -> 2; hx == 1 && hy == 0 -> 3
             hx == 1 && hy == 1 -> 4; hx == 0 && hy == 1 -> 5; hx == -1 && hy == 1 -> 6
             hx == -1 && hy == 0 -> 7; hx == -1 && hy == -1 -> 8; else -> 0
         }
-        synchronized(lock) { r[2] = v.toByte() }
-        schedule()
+        synchronized(lock) {
+            if (r[2] == v.toByte()) return
+            r[2] = v.toByte()
+        }
+        schedule(true)
     }
+
     fun stick(left: Boolean, x: Float, y: Float) {
         val o = if (left) 3 else 5
-        synchronized(lock) { r[o] = ax(x); r[o + 1] = ax(y) }
-        schedule()
+        val nx = ax(x)
+        val ny = ax(y)
+        var edge = false
+        synchronized(lock) {
+            val ox = r[o].toInt()
+            val oy = r[o + 1].toInt()
+            val bx = keep(ox, nx)
+            val by = keep(oy, ny)
+            if (bx == ox && by == oy) return
+            r[o] = bx.toByte(); r[o + 1] = by.toByte()
+            edge = (bx == 0 && by == 0) || (ox == 0 && oy == 0)
+        }
+        schedule(edge)
     }
+
     fun trig(i: Int, v: Int) {
-        synchronized(lock) { r[7 + i] = v.toByte() }
-        schedule()
+        synchronized(lock) {
+            if (r[7 + i] == v.toByte()) return
+            r[7 + i] = v.toByte()
+        }
+        schedule(true)
     }
 }
