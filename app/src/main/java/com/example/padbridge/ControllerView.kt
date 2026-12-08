@@ -142,7 +142,8 @@ class ControllerView(c: Context, private val pad: HidGamepad) : View(c) {
     }
     private fun releaseAll() { for (c in ctls) if (c.down) releaseCtl(c); owner.clear() }
 
-    override fun onTouchEvent(e: MotionEvent): Boolean {
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(e)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val i = e.actionIndex
